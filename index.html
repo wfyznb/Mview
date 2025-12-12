@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PSK模型预览器</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; }
+        #container { position: relative; width: 100vw; height: 100vh; }
+        #dropzone {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            padding: 20px;
+            background: rgba(255,255,255,0.9);
+            border: 2px dashed #ccc;
+            border-radius: 10px;
+            z-index: 10;
+        }
+        #info {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            background: rgba(0,0,0,0.7);
+            color: white;
+            padding: 15px;
+            border-radius: 5px;
+            max-width: 300px;
+            font-size: 12px;
+            z-index: 10;
+        }
+        #controls {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            background: rgba(255,255,255,0.9);
+            padding: 15px;
+            border-radius: 5px;
+            z-index: 10;
+        }
+        button, input[type="file"] {
+            margin: 5px;
+            padding: 8px 12px;
+            background: #4CAF50;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        button:hover { background: #45a049; }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <div id="dropzone">
+            <h3>PSK模型预览</h3>
+            <p>拖放PSK文件到此区域，或：</p>
+            <input type="file" id="fileInput" accept=".psk,.pskx">
+            <p>支持的格式：PSK / PSKX (ActorX Mesh)</p>
+        </div>
+        
+        <div id="info">
+            <h4>模型信息</h4>
+            <div id="modelInfo">等待加载文件...</div>
+        </div>
+        
+        <div id="controls">
+            <button id="toggleWireframe">切换线框</button>
+            <button id="resetView">重置视图</button>
+            <label>缩放: <input type="range" id="scale" min="0.1" max="5" step="0.1" value="1"></label>
+        </div>
+        
+        <canvas id="renderCanvas"></canvas>
+    </div>
+
+    <!-- 使用Three.js进行3D渲染 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- 使用OrbitControls进行相机控制 -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    
+    <script>
+        // ==================== PSK解析器 ====================
+        class PSKParser {
+            constructor(arrayBuffer) {
+                this.buffer = arrayBuffer;
+                this.view = new DataView(arrayBuffer);
+                this.offset = 0;
+                
+                // 数据结构定义
+                this.chunks = {};
+                this.vertices = [];
+                this.faces = [];
+                this.uvs = [];
+                this.materials = [];
+                this.bones = [];
+                this.vertexColors = [];
+                this.extraUVs = [];
+            }
+            
+            readString(length) {
+                let str = '';
+                for (let i = 0; i < length; i++) {
+                    const char = this.readUint8();
+                    if (char !== 0) str += String.fromCharCode(char);
+                }
+                return str.trim();
+            }
+            
+            readUint8() { return this.view.getUint8(this.offset++); }
+            readUint16() { 
+                const val = this.view.getUint16(this.offset, true);
+                this.offset += 2;
+                return val;
+            }
+            readUint32() {
+                const val = this.view.getUint32(this.offset, true);
+                this.offset += 4;
+                return val;
+            }
+            readFloat32() {
+                const val = this.view.getFloat32(this.offset, true);
+                this.offset += 4;
+                return val;
+            }
+            
+            readChunkHeader() {
+                const header = {
+                    chunkId: this.readString(20),
+                    typeFlag: this.readUint32(),
+                    dataSize: this.readUint32(),
+                    dataCount: this.readUint32()
+                };
+                return header;
+            }
+            
+            readFVector() {
+                return {
+                    x: this.readFloat32(),
+                    y: this.readFloat32(),
+                    z: this.readFloat32()
+                };
+            }
+            
+            readVector2() {
+                return {
+                    x: this.readFloat32(),
+                    y: this.readFloat32()
+                };
+            }
+            
+            readVVertex() {
+                const pointIndex = this.readUint16();
+                this.offset += 2; // pad
+                const u = this.readFloat32();
+                const v = this.readFloat32();
+                const matIndex = this.readUint8();
+                this.offset += 2; // reserved + pad
+                return { pointIndex, u, v, matIndex };
+            }
+            
+            readVVertex32() {
+                const pointIndex = this.readUint32();
+                const u = this.readFloat32();
+                const v = this.readFloat32();
+                const matIndex = this.readUint8();
+                this.offset += 2; // reserved + pad
+                return { pointIndex, u, v, matIndex };
+            }
+            
+            readVTriangle() {
+                const wedge0 = this.readUint16();
+                const wedge1 = this.readUint16();
+                const wedge2 = this.readUint16();
+                const matIndex = this.readUint8();
+                this.readUint8(); // auxMatIndex
+                const smoothingGroups = this.readUint32();
+                return { wedge0, wedge1, wedge2, matIndex, smoothingGroups };
+            }
+            
+            readVTriangle32() {
+                const wedge0 = this.readUint32();
+                const wedge1 = this.readUint32();
+                const wedge2 = this.readUint32();
+                const matIndex = this.readUint8();
+                this.readUint8(); // auxMatIndex
+                const smoothingGroups = this.readUint32();
+                return { wedge0, wedge1, wedge2, matIndex, smoothingGroups };
+            }
+            
+            readVMaterial() {
+                const materialName = this.readString(64);
+                this.offset += 24; // 跳过其他字段
+                return { materialName };
+            }
+            
+            readVColor() {
+                return {
+                    r: this.readUint8(),
+                    g: this.readUint8(),
+                    b: this.readUint8(),
+                    a: this.readUint8()
+                };
+            }
+            
+            parse() {
+                this.offset = 0;
+                
+                // 读取主文件头
+                const mainHeader = this.readChunkHeader();
+                if (mainHeader.chunkId !== "ACTRHEAD") {
+                    throw new Error("无效的PSK文件");
+                }
+                
+                // 解析所有数据块
+                while (this.offset < this.buffer.byteLength) {
+                    const header = this.readChunkHeader();
+                    const chunkStart = this.offset;
+                    
+                    switch (header.chunkId) {
+                        case "PNTS0000": // 顶点
+                            this.vertices = [];
+                            for (let i = 0; i < header.dataCount; i++) {
+                                this.vertices.push(this.readFVector());
+                            }
+                            break;
+                            
+                        case "VTXW0000": // 顶点索引和UV（16位）
+                            this.uvs = [];
+                            this.vertexIndices = [];
+                            this.matIndices = [];
+                            for (let i = 0; i < header.dataCount; i++) {
+                                const v = this.readVVertex();
+                                this.vertexIndices.push(v.pointIndex);
+                                this.uvs.push([v.u, 1 - v.v]); // 翻转V坐标
+                                this.matIndices.push(v.matIndex);
+                            }
+                            break;
+                            
+                        case "VTXW0001": // 顶点索引和UV（32位）
+                        case "VTXW0002":
+                            this.uvs = [];
+                            this.vertexIndices = [];
+                            this.matIndices = [];
+                            for (let i = 0; i < header.dataCount; i++) {
+                                const v = this.readVVertex32();
+                                this.vertexIndices.push(v.pointIndex);
+                                this.uvs.push([v.u, 1 - v.v]);
+                                this.matIndices.push(v.matIndex);
+                            }
+                            break;
+                            
+                        case "FACE0000": // 三角形面（16位）
+                            this.faces = [];
+                            for (let i = 0; i < header.dataCount; i++) {
+                                const face = this.readVTriangle();
+                                // 调整顶点顺序（Unreal使用左手坐标系）
+                                this.faces.push([face.wedge0, face.wedge2, face.wedge1]);
+                            }
+                            break;
+                            
+                        case "FACE3200": // 三角形面（32位）
+                            this.faces = [];
+                            for (let i = 0; i < header.dataCount; i++) {
+                                const face = this.readVTriangle32();
+                                this.faces.push([face.wedge0, face.wedge2, face.wedge1]);
+                            }
+                            break;
+                            
+                        case "MATT0000": // 材质
+                            this.materials = [];
+                            for (let i = 0; i < header.dataCount; i++) {
+                                this.materials.push(this.readVMaterial());
+                            }
+                            break;
+                            
+                        case "VERTEXCOLOR": // 顶点颜色
+                            this.vertexColors = [];
+                            for (let i = 0; i < header.dataCount; i++) {
+                                this.vertexColors.push(this.readVColor());
+                            }
+                            break;
+                            
+                        case "EXTRAUVS0": // 额外UV集
+                        case "EXTRAUVS1":
+                        case "EXTRAUVS2":
+                            const uvSet = [];
+                            for (let i = 0; i < header.dataCount; i++) {
+                                const uv = this.readVector2();
+                                uvSet.push([uv.x, 1 - uv.y]);
+                            }
+                            this.extraUVs.push(uvSet);
+                            break;
+                            
+                        default:
+                            // 跳过未知块
+                            this.offset += header.dataSize * header.dataCount;
+                    }
+                    
+                    // 确保位置对齐
+                    if (this.offset !== chunkStart + header.dataSize * header.dataCount) {
+                        this.offset = chunkStart + header.dataSize * header.dataCount;
+                    }
+                }
+                
+                return this;
+            }
+            
+            getMeshData() {
+                // 构建Three.js可用的几何数据
+                const positions = [];
+                const uvs = [];
+                const indices = [];
+                
+                // 使用wedge数据构建顶点
+                if (this.vertexIndices && this.uvs) {
+                    for (let i = 0; i < this.vertexIndices.length; i++) {
+                        const vertIdx = this.vertexIndices[i];
+                        if (vertIdx < this.vertices.length) {
+                            const vert = this.vertices[vertIdx];
+                            positions.push(vert.x, vert.z, -vert.y); // 转换为Three.js坐标系
+                            uvs.push(this.uvs[i][0], this.uvs[i][1]);
+                        }
+                    }
+                }
+                
+                // 构建索引
+                if (this.faces) {
+                    for (const face of this.faces) {
+                        indices.push(face[0], face[1], face[2]);
+                    }
+                }
+                
+                return {
+                    positions: new Float32Array(positions),
+                    uvs: new Float32Array(uvs),
+                    indices: new Uint32Array(indices),
+                    vertexCount: this.vertices.length,
+                    faceCount: this.faces.length,
+                    materialCount: this.materials.length,
+                    hasVertexColors: this.vertexColors.length > 0
+                };
+            }
+        }
+        
+        // ==================== 3D渲染器 ====================
+        class PSKViewer {
+            constructor(canvasId) {
+                this.canvas = document.getElementById(canvasId);
+                this.scene = new THREE.Scene();
+                this.scene.background = new THREE.Color(0x1a1a1a);
+                
+                // 相机
+                this.camera = new THREE.PerspectiveCamera(75, 
+                    this.canvas.clientWidth / this.canvas.clientHeight, 0.1, 1000);
+                this.camera.position.set(10, 10, 10);
+                
+                // 渲染器
+                this.renderer = new THREE.WebGLRenderer({
+                    canvas: this.canvas,
+                    antialias: true,
+                    alpha: true
+                });
+                this.renderer.setSize(this.canvas.clientWidth, this.canvas.clientHeight);
+                this.renderer.setPixelRatio(window.devicePixelRatio);
+                
+                // 控制器
+                this.controls = new THREE.OrbitControls(this.camera, this.renderer.domElement);
+                this.controls.enableDamping = true;
+                this.controls.dampingFactor = 0.05;
+                
+                // 灯光
+                this.setupLights();
+                
+                // 网格对象
+                this.mesh = null;
+                
+                // 渲染循环
+                this.animate();
+                
+                // 窗口大小调整
+                window.addEventListener('resize', () => this.onResize());
+                
+                // 初始化网格
+                this.createGrid();
+            }
+            
+            setupLights() {
+                // 环境光
+                const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+                this.scene.add(ambientLight);
+                
+                // 平行光
+                const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+                directionalLight.position.set(10, 20, 15);
+                this.scene.add(directionalLight);
+            }
+            
+            createGrid() {
+                // 创建坐标轴
+                const axesHelper = new THREE.AxesHelper(5);
+                this.scene.add(axesHelper);
+                
+                // 创建网格地面
+                const gridHelper = new THREE.GridHelper(20, 20);
+                gridHelper.position.y = -1;
+                this.scene.add(gridHelper);
+            }
+            
+            loadPSK(meshData) {
+                // 移除旧网格
+                if (this.mesh) {
+                    this.scene.remove(this.mesh);
+                    if (this.mesh.geometry) this.mesh.geometry.dispose();
+                    if (this.mesh.material) this.mesh.material.dispose();
+                }
+                
+                // 创建几何体
+                const geometry = new THREE.BufferGeometry();
+                geometry.setAttribute('position', new THREE.BufferAttribute(meshData.positions, 3));
+                geometry.setAttribute('uv', new THREE.BufferAttribute(meshData.uvs, 2));
+                geometry.setIndex(new THREE.BufferAttribute(meshData.indices, 1));
+                geometry.computeVertexNormals();
+                
+                // 创建材质
+                const material = new THREE.MeshStandardMaterial({
+                    color: 0x888888,
+                    metalness: 0.2,
+                    roughness: 0.8,
+                    side: THREE.DoubleSide,
+                    wireframe: false
+                });
+                
+                // 创建网格
+                this.mesh = new THREE.Mesh(geometry, material);
+                this.scene.add(this.mesh);
+                
+                // 调整相机位置
+                const bbox = new THREE.Box3().setFromObject(this.mesh);
+                const center = bbox.getCenter(new THREE.Vector3());
+                const size = bbox.getSize(new THREE.Vector3());
+                const maxDim = Math.max(size.x, size.y, size.z);
+                
+                this.camera.position.copy(center);
+                this.camera.position.x += maxDim * 1.5;
+                this.camera.position.y += maxDim * 0.5;
+                this.camera.position.z += maxDim * 1.5;
+                this.controls.target.copy(center);
+                this.controls.update();
+                
+                // 更新信息显示
+                this.updateInfo(meshData);
+            }
+            
+            updateInfo(meshData) {
+                const infoDiv = document.getElementById('modelInfo');
+                infoDiv.innerHTML = `
+                    <strong>顶点:</strong> ${meshData.vertexCount}<br>
+                    <strong>面:</strong> ${meshData.faceCount}<br>
+                    <strong>材质:</strong> ${meshData.materialCount}<br>
+                    <strong>顶点颜色:</strong> ${meshData.hasVertexColors ? '是' : '否'}<br>
+                    <strong>UV通道:</strong> ${meshData.uvs.length / 2 / meshData.vertexCount}
+                `;
+            }
+            
+            toggleWireframe() {
+                if (this.mesh) {
+                    this.mesh.material.wireframe = !this.mesh.material.wireframe;
+                }
+            }
+            
+            resetView() {
+                this.controls.reset();
+            }
+            
+            setScale(scale) {
+                if (this.mesh) {
+                    this.mesh.scale.setScalar(scale);
+                }
+            }
+            
+            onResize() {
+                this.camera.aspect = this.canvas.clientWidth / this.canvas.clientHeight;
+                this.camera.updateProjectionMatrix();
+                this.renderer.setSize(this.canvas.clientWidth, this.canvas.clientHeight);
+            }
+            
+            animate() {
+                requestAnimationFrame(() => this.animate());
+                this.controls.update();
+                this.renderer.render(this.scene, this.camera);
+            }
+        }
+        
+        // ==================== 主程序 ====================
+        let viewer = null;
+        
+        document.addEventListener('DOMContentLoaded', () => {
+            // 初始化3D查看器
+            viewer = new PSKViewer('renderCanvas');
+            
+            // 文件拖放功能
+            const dropzone = document.getElementById('dropzone');
+            const fileInput = document.getElementById('fileInput');
+            
+            dropzone.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                dropzone.style.borderColor = '#4CAF50';
+            });
+            
+            dropzone.addEventListener('dragleave', () => {
+                dropzone.style.borderColor = '#ccc';
+            });
+            
+            dropzone.addEventListener('drop', (e) => {
+                e.preventDefault();
+                dropzone.style.borderColor = '#ccc';
+                
+                const file = e.dataTransfer.files[0];
+                if (file) {
+                    loadPSKFile(file);
+                }
+            });
+            
+            fileInput.addEventListener('change', (e) => {
+                const file = e.target.files[0];
+                if (file) {
+                    loadPSKFile(file);
+                }
+            });
+            
+            // 控件事件
+            document.getElementById('toggleWireframe').addEventListener('click', () => {
+                viewer.toggleWireframe();
+            });
+            
+            document.getElementById('resetView').addEventListener('click', () => {
+                viewer.resetView();
+            });
+            
+            document.getElementById('scale').addEventListener('input', (e) => {
+                viewer.setScale(parseFloat(e.target.value));
+            });
+            
+            // 加载示例文件（可选）
+            // loadExampleFile();
+        });
+        
+        function loadPSKFile(file) {
+            const reader = new FileReader();
+            
+            reader.onload = function(e) {
+                try {
+                    const arrayBuffer = e.target.result;
+                    const parser = new PSKParser(arrayBuffer);
+                    parser.parse();
+                    const meshData = parser.getMeshData();
+                    
+                    viewer.loadPSK(meshData);
+                    
+                    // 更新文件名显示
+                    document.getElementById('dropzone').innerHTML = `
+                        <h3>已加载: ${file.name}</h3>
+                        <p>大小: ${(file.size / 1024).toFixed(1)} KB</p>
+                        <input type="file" id="fileInput" accept=".psk,.pskx">
+                    `;
+                    
+                    // 重新绑定文件输入事件
+                    document.getElementById('fileInput').addEventListener('change', (e) => {
+                        const newFile = e.target.files[0];
+                        if (newFile) loadPSKFile(newFile);
+                    });
+                    
+                } catch (error) {
+                    alert('解析PSK文件时出错: ' + error.message);
+                    console.error(error);
+                }
+            };
+            
+            reader.onerror = function() {
+                alert('读取文件失败');
+            };
+            
+            reader.readAsArrayBuffer(file);
+        }
+        
+        // 可选：加载示例文件
+        async function loadExampleFile() {
+            // 这里可以提供一个示例PSK文件
+            // const response = await fetch('example.psk');
+            // const arrayBuffer = await response.arrayBuffer();
+            // ... 解析和显示代码
+        }
+    </script>
+</body>
+</html>
